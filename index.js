@@ -357,6 +357,22 @@ app.post("/report", upload.single("image"), async (req, res) => {
     }
 })
 
+  // gets reports by user id
+app.get("/reports/user/:id", async (req, res) => {
+  try {
+    // people may only read their own reports (municipality / superAdmin may read anyone's)
+    if (req.user.role === "user" && String(req.user.id) !== req.params.id) {
+      return res.status(403).json({ message: "Not allowed" });
+    }
+    const collection = db.collection("reports");
+    const reports = await collection.find({ userId: req.params.id }).sort({ createdAt: -1 }).toArray();
+    res.json(reports);
+  } catch (error) {
+    console.error("Error fetching user reports:", error);
+    res.status(500).json({ message: "Internal Server Error" });
+  }
+});
+
 //Endpoint to get reports for userdashbaord only
 app.get("/reports", async (req, res) => {
   try {
@@ -419,10 +435,7 @@ app.get("/geocode", async (req, res) => {
     if (!address) {
       return res.status(400).json({ message: "Address is required" });
     }
-    const response = await axios.get(
-      `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(address)}&format=json`,
-      {headers: {"User-Agent": "pothole-detection-app"}}
-    ) 
+    const response = await nominatimSearch({ q: address, format: "json" })
     if (response.data.length === 0) {
       return res.status(404).json({ message: "Location not found" })
     }
@@ -435,36 +448,50 @@ app.get("/geocode", async (req, res) => {
   }
 })
 
+const suggestionCache = new Map();               // "zoo lake" -> { at, data }
+const CACHE_MS = 10 * 60 * 1000;                 // keep answers for 10 minutes
+let nextNominatimSlot = 0;
+
+async function nominatimSearch(params) {
+  const now = Date.now();
+  const wait = Math.max(0, nextNominatimSlot - now);
+  nextNominatimSlot = now + wait + 1100;         // reserve our turn (1.1s apart)
+  if (wait > 0) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  return axios.get("https://nominatim.openstreetmap.org/search", {
+    params,
+    timeout: 8000,
+    headers: { "User-Agent": "pothole-detection-app (mutafransheska45@gmail.com)" }
+  });
+}
+
 app.get("/geocode/suggestions", async (req, res) => {
   try {
-      const { address } = req.query;
-      console.log("Suggestion search:", address);
-      if (!address) {
-        return res.status(400).json({message: "Address is required"});
-      }
-      const response = await axios.get("https://nominatim.openstreetmap.org/search",{
-      params: {
-        q: address,
-        format: "json",
-        limit: 5
-      },
-      headers: {
-        "User-Agent": "pothole-detection-app"
-      }}
-  )
-  // console.log("Nominatim results:", response.data);
-  const suggestions = response.data.map((place) => ({
-    name: place.display_name,
-    latitude: place.lat,
-    longitude: place.lon
+    const address = String(req.query.address || "").trim();
+    if (!address) {
+      return res.status(400).json({ message: "Address is required" });
+    }
+    const key = address.toLowerCase();
+    const cached = suggestionCache.get(key);
+    if (cached && Date.now() - cached.at < CACHE_MS) {
+      return res.json(cached.data);
+    }
+    const response = await nominatimSearch({ q: address, format: "json", limit: 5 });
+    const suggestions = response.data.map((place) => ({
+      name: place.display_name,
+      latitude: place.lat,
+      longitude: place.lon
     }));
-    console.log("Sending suggestions:", suggestions);
+    if (suggestionCache.size > 500) suggestionCache.clear();   // keep memory small
+    suggestionCache.set(key, { at: Date.now(), data: suggestions });
     res.json(suggestions);
   } catch (error) {
-    console.error("Error getting location suggestions:",error.response?.data || error.message)
-    res.status(500).json({message: "Unable to get location suggestions"})
+    // log the status only (not the whole HTML error page)
+    console.error("Error getting location suggestions:", error.response?.status || error.message);
+    res.status(503).json({ message: "Location search is busy, please try again in a moment" });
   }
-})
+});
 
 if (require.main === module) {
   app.listen(PORT, async () => {

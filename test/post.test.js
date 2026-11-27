@@ -237,7 +237,7 @@ describe("POST /report", () => {
     Object.entries(fields).forEach(([key, value]) => {
       if (!omit.includes(key)) req.field(key, value);
     })
-    if (image) req.attach("image", Buffer.from("fake-image-bytes"), "pothole.jpg");
+    if (image) req.attach("image", Buffer.from("fake-image-bytes"), "pothole5.jpg");
     return req
   }
 
